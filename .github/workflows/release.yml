@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            extension: so
+          - runner: ubuntu-24.04-arm
+            goos: linux
+            goarch: arm64
+            extension: so
+          - runner: macos-latest
+            goos: darwin
+            goarch: arm64
+            extension: dylib
+          - runner: windows-latest
+            goos: windows
+            goarch: amd64
+            extension: dll
+    runs-on: ${{ matrix.runner }}
+    env:
+      CGO_ENABLED: '1'
+      ASSET: quota-status-${{ matrix.goos }}-${{ matrix.goarch }}.${{ matrix.extension }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Configure MinGW
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $gcc = (Get-Command gcc.exe -ErrorAction Stop).Source
+          if ((& $gcc -dumpmachine) -notmatch '^x86_64-.*mingw') {
+            throw 'Expected the native x86_64 MinGW-w64 compiler'
+          }
+          (Split-Path -Parent $gcc) >> $env:GITHUB_PATH
+          "CC=gcc" >> $env:GITHUB_ENV
+      - name: Build native shared library
+        shell: bash
+        env:
+          EXPECT_OS: ${{ matrix.goos }}
+          EXPECT_ARCH: ${{ matrix.goarch }}
+        run: |
+          test "$(go env GOHOSTOS)" = "$EXPECT_OS"
+          test "$(go env GOHOSTARCH)" = "$EXPECT_ARCH"
+          mkdir -p dist
+          go build -trimpath -buildmode=c-shared -o "dist/$ASSET" .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          path: dist/${{ env.ASSET }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish shared libraries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/quota-status-* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/quota-status-* --verify-tag --generate-notes
+          fi
