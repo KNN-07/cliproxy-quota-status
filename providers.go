@@ -63,13 +63,13 @@ func fetchQuota(ctx context.Context, host hostCaller, provider string, entry aut
 		return upstream(ctx, host, method, endpoint, headers, body)
 	}
 	if proxy := fieldText(fields, "proxy_url", "proxy-url"); proxy != "" {
-		transport, err := credentialTransport(proxy)
+		client, err := credentialQuotaClient(proxy)
 		if err != nil {
 			return quotaData{}, err
 		}
-		defer transport.CloseIdleConnections()
+		defer client.CloseIdleConnections()
 		request = func(ctx context.Context, method, endpoint string, headers http.Header, body []byte) (upstreamResponse, error) {
-			return proxiedUpstream(ctx, transport, method, endpoint, headers, body)
+			return proxiedUpstream(ctx, client, method, endpoint, headers, body)
 		}
 	}
 
@@ -224,7 +224,7 @@ func fetchAntigravity(ctx context.Context, request quotaRequester, headers http.
 	return data, lastErr
 }
 
-func credentialTransport(proxy string) (*http.Transport, error) {
+func credentialQuotaClient(proxy string) (*http.Client, error) {
 	var proxyURL *url.URL
 	switch strings.ToLower(proxy) {
 	case "direct", "none":
@@ -243,11 +243,37 @@ func credentialTransport(proxy string) (*http.Transport, error) {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = http.ProxyURL(proxyURL)
-	return transport, nil
+	return &http.Client{Transport: transport, CheckRedirect: checkQuotaRedirect}, nil
 }
 
-func proxiedUpstream(ctx context.Context, transport *http.Transport, method, endpoint string, headers http.Header, body []byte) (upstreamResponse, error) {
-	res, err := roundTripQuota(ctx, transport, method, endpoint, headers, body)
+func checkQuotaRedirect(req *http.Request, via []*http.Request) error {
+	origin := via[0].URL
+	target := req.URL
+	if target.Scheme != origin.Scheme || !strings.EqualFold(target.Hostname(), origin.Hostname()) || quotaOriginPort(target) != quotaOriginPort(origin) {
+		return http.ErrUseLastResponse
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
+}
+
+func quotaOriginPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	switch u.Scheme {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func proxiedUpstream(ctx context.Context, client *http.Client, method, endpoint string, headers http.Header, body []byte) (upstreamResponse, error) {
+	res, err := doQuotaRequest(ctx, client, method, endpoint, headers, body)
 	if ctx.Err() != nil {
 		return upstreamResponse{}, errors.New("Quota request timed out")
 	}
@@ -258,14 +284,13 @@ func proxiedUpstream(ctx context.Context, transport *http.Transport, method, end
 	return res, nil
 }
 
-func roundTripQuota(ctx context.Context, transport *http.Transport, method, endpoint string, headers http.Header, body []byte) (upstreamResponse, error) {
+func doQuotaRequest(ctx context.Context, client *http.Client, method, endpoint string, headers http.Header, body []byte) (upstreamResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return upstreamResponse{}, err
 	}
 	req.Header = headers.Clone()
-	// A single round trip keeps the request on its configured provider endpoint.
-	res, err := transport.RoundTrip(req)
+	res, err := client.Do(req)
 	if err != nil {
 		return upstreamResponse{}, err
 	}
