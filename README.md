@@ -18,7 +18,7 @@ It shows, per provider, how much quota your credentials have left, how many are 
 | Kimi | Usage windows |
 | Everything else | Routing status only (routing, cooling, disabled) |
 
-Quota and profile requests use the same endpoints and headers as the official CLIProxyAPI management UI. A credential with a `proxy_url` (or `proxy-url`) routes its requests through that HTTP, HTTPS, or SOCKS5 proxy. Set the override to `direct` or `none` to connect directly. Invalid or unreachable credential proxies cause the poll to fail. Credentials without a proxy override use CLIProxyAPI's HTTP client and its global proxy settings.
+Quota and profile requests use the same endpoints and headers as the official CLIProxyAPI management UI. Set the top-level `proxy_url` key in the OAuth credential JSON to use the same HTTP, HTTPS, or SOCKS5 proxy for quota polling and CLIProxyAPI inference. The plugin also accepts `proxy-url` as a polling-only alias. Set the override to `direct` or `none` to connect directly. Invalid or unreachable credential proxies cause the poll to fail. Credentials without a proxy override use CLIProxyAPI's HTTP client and its global proxy settings.
 
 ## Install
 
