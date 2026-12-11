@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -40,6 +42,8 @@ type upstreamResponse struct {
 	Body       []byte
 }
 
+type quotaRequester func(context.Context, string, string, http.Header, []byte) (upstreamResponse, error)
+
 func fetchQuota(ctx context.Context, host hostCaller, provider string, entry authEntry, raw json.RawMessage) (quotaData, error) {
 	credential := readObject(raw)
 	if credential == nil {
@@ -53,6 +57,20 @@ func fetchQuota(ctx context.Context, host hostCaller, provider string, entry aut
 	}
 	if token == "" {
 		return quotaData{}, errors.New("Credential has no access token")
+	}
+
+	request := func(ctx context.Context, method, endpoint string, headers http.Header, body []byte) (upstreamResponse, error) {
+		return upstream(ctx, host, method, endpoint, headers, body)
+	}
+	if proxy := fieldText(fields, "proxy_url", "proxy-url"); proxy != "" {
+		transport, err := credentialTransport(proxy)
+		if err != nil {
+			return quotaData{}, err
+		}
+		defer transport.CloseIdleConnections()
+		request = func(ctx context.Context, method, endpoint string, headers http.Header, body []byte) (upstreamResponse, error) {
+			return proxiedUpstream(ctx, transport, method, endpoint, headers, body)
+		}
 	}
 
 	headers := make(http.Header)
@@ -69,7 +87,7 @@ func fetchQuota(ctx context.Context, host hostCaller, provider string, entry aut
 		if accountID != "" {
 			headers.Set("Chatgpt-Account-Id", accountID)
 		}
-		data, err = fetchUsage(ctx, host, codexUsageURL, headers, parseCodex)
+		data, err = fetchUsage(ctx, request, codexUsageURL, headers, parseCodex)
 		if data.plan == nil {
 			data.plan = planName(strings.ToLower(firstText(fieldText(fields, "plan_type", "planType"), fieldText(idClaims, "chatgpt_plan_type", "plan_type"))))
 		}
@@ -79,9 +97,9 @@ func fetchQuota(ctx context.Context, host hostCaller, provider string, entry aut
 		headers.Set("Anthropic-Beta", "oauth-2025-04-20")
 		usageHeaders := headers.Clone()
 		usageHeaders.Set("Accept", "application/json")
-		data, err = fetchUsage(ctx, host, claudeUsageURL, usageHeaders, parseClaude)
+		data, err = fetchUsage(ctx, request, claudeUsageURL, usageHeaders, parseClaude)
 		if err == nil {
-			data.plan = claudePlan(optionalProfile(ctx, host, http.MethodGet, claudeProfileURL, headers, nil))
+			data.plan = claudePlan(optionalProfile(ctx, request, http.MethodGet, claudeProfileURL, headers, nil))
 		}
 	case "antigravity":
 		headers.Set("Content-Type", "application/json")
@@ -91,13 +109,13 @@ func fetchQuota(ctx context.Context, host hostCaller, provider string, entry aut
 		if project == "" {
 			return quotaData{}, errors.New("Credential has no project ID")
 		}
-		data, err = fetchAntigravity(ctx, host, headers, project)
+		data, err = fetchAntigravity(ctx, request, headers, project)
 	case "kimi":
 		endpoint := kimiEndpoint(credential, entry)
-		data, err = fetchUsage(ctx, host, endpoint, headers, parseKimi)
+		data, err = fetchUsage(ctx, request, endpoint, headers, parseKimi)
 		if err == nil {
 			headers.Set("Accept", "application/json")
-			profile := optionalProfile(ctx, host, http.MethodGet, strings.TrimSuffix(endpoint, "/usages")+"/me", headers, nil)
+			profile := optionalProfile(ctx, request, http.MethodGet, strings.TrimSuffix(endpoint, "/usages")+"/me", headers, nil)
 			if text(profile["user_id"]) != "" {
 				data.plan = planName(text(profile["user_level_name"]))
 			}
@@ -106,8 +124,8 @@ func fetchQuota(ctx context.Context, host hostCaller, provider string, entry aut
 	return data, err
 }
 
-func fetchUsage(ctx context.Context, host hostCaller, endpoint string, headers http.Header, parse func(object, time.Time) quotaData) (quotaData, error) {
-	res, err := upstream(ctx, host, http.MethodGet, endpoint, headers, nil)
+func fetchUsage(ctx context.Context, request quotaRequester, endpoint string, headers http.Header, parse func(object, time.Time) quotaData) (quotaData, error) {
+	res, err := request(ctx, http.MethodGet, endpoint, headers, nil)
 	if err != nil {
 		return quotaData{}, err
 	}
@@ -138,24 +156,24 @@ func failedUsage(res upstreamResponse, now time.Time) (quotaData, error) {
 	return quotaData{}, fmt.Errorf("Upstream quota HTTP %d", res.StatusCode)
 }
 
-func optionalProfile(ctx context.Context, host hostCaller, method, endpoint string, headers http.Header, body []byte) object {
+func optionalProfile(ctx context.Context, request quotaRequester, method, endpoint string, headers http.Header, body []byte) object {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	res, err := upstream(ctx, host, method, endpoint, headers, body)
+	res, err := request(ctx, method, endpoint, headers, body)
 	if err != nil || res.StatusCode < 200 || res.StatusCode >= 300 {
 		return nil
 	}
 	return readObject(res.Body)
 }
 
-func fetchAntigravity(ctx context.Context, host hostCaller, headers http.Header, project string) (quotaData, error) {
+func fetchAntigravity(ctx context.Context, request quotaRequester, headers http.Header, project string) (quotaData, error) {
 	body, _ := json.Marshal(map[string]string{"project": project})
 	var data quotaData
 	seen := make(map[string]bool)
 	lastErr := errors.New("Upstream returned no quota windows")
 	for _, endpoint := range antigravityQuotaURLs {
 		attemptCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		res, err := upstream(attemptCtx, host, http.MethodPost, endpoint, headers, body)
+		res, err := request(attemptCtx, http.MethodPost, endpoint, headers, body)
 		cancel()
 		if err != nil {
 			lastErr = err
@@ -185,7 +203,7 @@ func fetchAntigravity(ctx context.Context, host hostCaller, headers http.Header,
 	if len(data.windows) > 0 {
 		// A fallback host may throttle the quota query while another returns usable data.
 		data.limitedUntil = nil
-		profile := unwrapBody(optionalProfile(ctx, host, http.MethodPost, antigravityAssistURL, headers,
+		profile := unwrapBody(optionalProfile(ctx, request, http.MethodPost, antigravityAssistURL, headers,
 			[]byte(`{"metadata":{"ideType":"ANTIGRAVITY"}}`)))
 		tier := firstText(text(nested(profile, "paidTier", "paid_tier")["id"]), text(nested(profile, "currentTier", "current_tier")["id"]))
 		switch tier {
@@ -204,6 +222,64 @@ func fetchAntigravity(ctx context.Context, host hostCaller, headers http.Header,
 		return data, nil
 	}
 	return data, lastErr
+}
+
+func credentialTransport(proxy string) (*http.Transport, error) {
+	var proxyURL *url.URL
+	switch strings.ToLower(proxy) {
+	case "direct", "none":
+		// A nil proxy URL bypasses both the host and environment proxies.
+	default:
+		parsed, err := url.Parse(proxy)
+		if err != nil || parsed.Hostname() == "" {
+			return nil, errors.New("Invalid credential proxy URL")
+		}
+		switch parsed.Scheme {
+		case "http", "https", "socks5", "socks5h":
+			proxyURL = parsed
+		default:
+			return nil, errors.New("Unsupported credential proxy scheme")
+		}
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.Proxy = http.ProxyURL(proxyURL)
+	return transport, nil
+}
+
+func proxiedUpstream(ctx context.Context, transport *http.Transport, method, endpoint string, headers http.Header, body []byte) (upstreamResponse, error) {
+	res, err := roundTripQuota(ctx, transport, method, endpoint, headers, body)
+	if ctx.Err() != nil {
+		return upstreamResponse{}, errors.New("Quota request timed out")
+	}
+	if err != nil {
+		// Transport errors may include private proxy details.
+		return upstreamResponse{}, errors.New("Upstream quota request failed")
+	}
+	return res, nil
+}
+
+func roundTripQuota(ctx context.Context, transport *http.Transport, method, endpoint string, headers http.Header, body []byte) (upstreamResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return upstreamResponse{}, err
+	}
+	req.Header = headers.Clone()
+	// A single round trip keeps the request on its configured provider endpoint.
+	res, err := transport.RoundTrip(req)
+	if err != nil {
+		return upstreamResponse{}, err
+	}
+	defer res.Body.Close()
+
+	const maxBody = 1 << 20
+	raw, err := io.ReadAll(io.LimitReader(res.Body, maxBody+1))
+	if err != nil {
+		return upstreamResponse{}, err
+	}
+	if len(raw) > maxBody {
+		return upstreamResponse{}, errors.New("Upstream quota response too large")
+	}
+	return upstreamResponse{StatusCode: res.StatusCode, Headers: res.Header, Body: raw}, nil
 }
 
 func upstream(ctx context.Context, host hostCaller, method, endpoint string, headers http.Header, body []byte) (upstreamResponse, error) {
